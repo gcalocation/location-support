@@ -37,13 +37,15 @@ async function fetchAll(table, orderCol) {
   return out;
 }
 async function loadAll() {
-  const [apps, sups, memos, st] = await Promise.all([fetchAll("applications", "id"), fetchAll("supports", "region"), fetchAll("memos", "created_at"), sb.from("settings").select("value").eq("key", "staff").maybeSingle()]);
+  const [apps, sups, memos, st] = await Promise.all([fetchAll("applications", "id"), fetchAll("supports", "region"), fetchAll("memos", "created_at"), sb.from("settings").select("key,value").in("key", ["staff", "upload_url"])]);
   if (st.error) throw st.error;
+  const setting = (k) => { const r = (st.data || []).find((x) => x.key === k); return r ? r.value : null; };
   const by = {};
   sups.forEach((s) => (by[s.application_id] = by[s.application_id] || []).push({ region: s.region, status: s.status }));
-  const staff = st.data && Array.isArray(st.data.value) && st.data.value.length ? st.data.value : [...STAFF];
+  const sv = setting("staff"), staff = Array.isArray(sv) && sv.length ? sv : [...STAFF];
+  const up = setting("upload_url");
   let author = ""; try { author = localStorage.getItem(AUTHOR_KEY) || ""; } catch (e) { /* 저장소 사용 불가 */ }
-  S = { apps: apps.map((r) => appFromRow(r, by[r.id] || [])), memos: memos.map(memoFromRow), staff, author: staff.includes(author) ? author : staff[0] };
+  S = { apps: apps.map((r) => appFromRow(r, by[r.id] || [])), memos: memos.map(memoFromRow), staff, uploadUrl: typeof up === "string" && /^https:\/\/script\.google\.com\//.test(up) ? up : "", author: staff.includes(author) ? author : staff[0] };
 }
 async function reloadData() { try { await loadAll(); } catch (e) { console.error(e); } }
 

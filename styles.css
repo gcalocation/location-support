@@ -325,3 +325,10 @@ a.nm:hover { text-decoration: underline; }
 .selbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 18px; margin-bottom: 16px; }
 .selbar .warn, .top-tools .warn { color: var(--rec); font-weight: 700; font-size: 0.8125rem; }
 @media (max-width: 860px) { .rowwrap.head { display: none; } }
+
+/* ---------- 첨부 올리기 ---------- */
+.drop { border-radius: var(--r-lg); box-shadow: var(--press); padding: 22px; text-align: center; color: var(--ink-2); }
+.drop b { color: var(--ink); display: block; margin-bottom: 4px; }
+.drop.over { box-shadow: var(--press), 0 0 0 3px var(--rec); }
+.file .warn { color: var(--rec); font-weight: 700; font-size: 0.8125rem; }
+.file { flex-wrap: wrap; }

@@ -38,7 +38,7 @@ const badge = (s) => `<span class="badge" data-s="${esc(s)}">${esc(s)}</span>`;
 const opts = (list, sel, blank) => (blank ? `<option value="">${esc(blank)}</option>` : "") + list.map((x) => `<option ${x === sel ? "selected" : ""}>${esc(x)}</option>`).join("");
 
 /* ---------- 라우터 ---------- */
-const view = { filters: { q: "", year: "", region: "", type: "", category: "", status: "전체", sort: "latest", limit: 60 }, dashYear: String(new Date().getFullYear()), draft: null, step: 0, edit: null, memoEdit: null, memoDel: null, sel: new Set(), delConfirm: false, appDel: false, imp: null, exp: { from: `${new Date().getFullYear()}-01-01`, to: todayIso() } };
+const view = { filters: { q: "", year: "", region: "", type: "", category: "", status: "전체", sort: "latest", limit: 60 }, dashYear: String(new Date().getFullYear()), draft: null, step: 0, edit: null, memoEdit: null, memoDel: null, uploads: {}, fileDel: null, sel: new Set(), delConfirm: false, appDel: false, imp: null, exp: { from: `${new Date().getFullYear()}-01-01`, to: todayIso() } };
 function route(keepScroll) {
   if (!S) return;
   const h = location.hash.replace(/^#/, "") || "/";
@@ -54,7 +54,7 @@ function route(keepScroll) {
   else if (seg === "import") main.innerHTML = vImport();
   else if (seg === "settings") main.innerHTML = vSettings();
   else main.innerHTML = `<div class="panel empty"><b>없는 화면입니다</b>왼쪽 메뉴에서 이동해 주세요.</div>`;
-  if (!keepScroll) { window.scrollTo(0, 0); view.memoEdit = null; view.memoDel = null; view.sel.clear(); view.delConfirm = false; view.appDel = false; }
+  if (!keepScroll) { window.scrollTo(0, 0); view.memoEdit = null; view.memoDel = null; view.fileDel = null; view.sel.clear(); view.delConfirm = false; view.appDel = false; }
 }
 
 /* 신청 등록 때 입력하는 모든 항목 (목록 CSV·대시보드 엑셀 공통) */
@@ -360,6 +360,39 @@ function saveMemoEdit(form) {
   dbRun(async () => q(await sb.from("memos").update({ body: m.text, memo_date: m.date, method: m.method, category: m.category, region: m.region }).eq("id", m.id)), "메모를 수정했어요");
 }
 
+/* ---------- 첨부파일 올리기 (구글 드라이브) ---------- */
+const MAX_UPLOAD = 25 * 1024 * 1024;
+async function uploadOne(a, file) {
+  const { data } = await sb.auth.getSession(); const token = data.session && data.session.access_token;
+  if (!token) throw new Error("로그인이 풀렸어요. 다시 로그인해 주세요");
+  const b64 = await new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(",")[1] || ""); fr.onerror = () => rej(new Error("파일을 읽지 못했어요")); fr.readAsDataURL(file); });
+  const resp = await fetch(S.uploadUrl, { method: "POST", body: JSON.stringify({ token, appId: a.id, title: a.title, fileName: file.name, mimeType: file.type, data: b64 }) });
+  const out = await resp.json();
+  if (!out.ok) throw new Error(out.error || "업로드에 실패했어요");
+  return out;
+}
+async function uploadFiles(a, fileList) {
+  if (!S.uploadUrl) return toast("파일 올리기가 아직 설정되지 않았어요");
+  const list = [...fileList]; if (!list.length) return;
+  const rows = view.uploads[a.id] = (view.uploads[a.id] || []).filter((u) => u.state !== "done");
+  const items = list.map((f) => ({ name: f.name, state: f.size > MAX_UPLOAD ? "error" : "wait", msg: f.size > MAX_UPLOAD ? "25MB를 넘어요. 링크로 연결해 주세요" : "" }));
+  rows.push(...items); if (location.hash.includes(encodeURIComponent(a.id))) route(true);
+  let ok = 0;
+  for (let i = 0; i < list.length; i++) {
+    if (items[i].state === "error") continue;
+    items[i].state = "up"; if (location.hash.includes(encodeURIComponent(a.id))) route(true);
+    try {
+      const out = await uploadOne(a, list[i]);
+      a.files = [...a.files, { name: out.name, url: out.url, driveId: out.id }]; items[i].state = "done"; ok++;
+      const files = a.files; await dbRun(async () => q(await sb.from("applications").update({ files }).eq("id", a.id)));
+    } catch (e) { items[i].state = "error"; items[i].msg = String(e.message || e); }
+    if (location.hash.includes(encodeURIComponent(a.id))) route(true);
+  }
+  if (ok) { const m = addMemo(a, { text: `첨부파일 ${ok}개를 올렸습니다: ${items.filter((x) => x.state === "done").map((x) => x.name).join(", ")}` }); dbRun(async () => persistMemo(m)); }
+  toast(ok === list.length ? `파일 ${ok}개를 올렸어요` : `${ok}개 올렸고 ${list.length - ok}개는 올리지 못했어요`);
+  if (location.hash.includes(encodeURIComponent(a.id))) route(true);
+}
+
 /* ---------- 신청 삭제 ---------- */
 function deleteApps(ids) {
   const set = new Set(ids);
@@ -375,7 +408,17 @@ function vDetail(id) {
   const supports = a.supports.map((s, i) => `<div class="support"><b>${esc(s.region)}</b><select data-act="sup" data-i="${i}" aria-label="${esc(s.region)} 상태">${opts(STATUSES, s.status)}</select></div>`).join("");
   const memos = memosOf(id);
   const tl = memos.map((m, i) => memoItem(m, i)).join("");
-  const files = a.files.map((f) => `<li class="file"><span class="ext">링크</span>${safeUrl(f.url) ? `<a class="nm" href="${esc(safeUrl(f.url))}" target="_blank" rel="noopener noreferrer">${esc(f.name)}</a>` : `<span class="nm">${esc(f.name)}</span>`}</li>`).join("") || `<li class="hint">연결된 첨부 링크가 없습니다.</li>`;
+  const files = a.files.map((f, i) => {
+    const kind = f.driveId || /drive\.google\.com/.test(f.url || "") ? "드라이브" : "링크";
+    const rm = view.fileDel === i
+      ? `<span class="warn">목록에서만 빼요. 드라이브 파일은 그대로예요.</span><button class="btn sm rec" data-act="filermyes" data-i="${i}">제거</button><button class="btn sm" data-act="filermno">취소</button>`
+      : `<button class="btn sm" data-act="filerm" data-i="${i}" aria-label="${esc(f.name)} 목록에서 제거">제거</button>`;
+    return `<li class="file"><span class="ext">${kind}</span>${safeUrl(f.url) ? `<a class="nm" href="${esc(safeUrl(f.url))}" target="_blank" rel="noopener noreferrer">${esc(f.name)}</a>` : `<span class="nm">${esc(f.name)}</span>`}${rm}</li>`;
+  }).join("") || `<li class="hint">연결된 첨부파일이 없습니다.</li>`;
+  const ups = (view.uploads[a.id] || []).map((u) => `<li class="file"><span class="ext">${u.state === "done" ? "완료" : u.state === "error" ? "실패" : "…"}</span><span class="nm">${esc(u.name)}</span><span class="sz">${u.state === "error" ? esc(u.msg) : u.state === "done" ? "올렸어요" : "올리는 중"}</span></li>`).join("");
+  const uploadBox = S.uploadUrl
+    ? `<div class="drop" id="updrop"><b>파일을 끌어다 놓거나 선택하세요</b>한 파일당 25MB 이하, 여러 개 가능<br><label class="btn sm" style="margin-top:12px;cursor:pointer">파일 선택<input type="file" id="upfile" class="sr" multiple></label></div>${ups ? `<ul class="files" style="margin-top:12px">${ups}</ul>` : ""}`
+    : `<div class="hint">파일 올리기는 아직 설정 전이에요. 아래에서 드라이브 링크를 붙여 넣어 연결할 수 있어요.</div>`;
   return `
   <div class="crumb"><a class="btn sm" href="#/apps">← 신청 목록</a></div>
   <header class="top">
@@ -388,9 +431,10 @@ function vDetail(id) {
         <div class="memo-form" style="grid-template-columns:1fr auto;align-items:end"><label class="field"><span>지역 추가</span><select id="addreg">${opts(REGIONS.filter((r) => !a.supports.some((s) => s.region === r)), "", "지역 선택")}</select></label><button class="btn sm" data-act="addreg" style="height:44px">추가</button></div></section>
       ${workPanel(a)}
       ${applicantPanel(a)}
-      <section class="panel"><h2 class="panel-title">첨부파일</h2><p class="panel-note">구글 드라이브 파일의 공유 링크를 붙여 넣어 연결합니다.</p><ul class="files">${files}</ul>
-        ${a.drivePath ? `<p class="panel-note" style="margin:12px 0 0">드라이브 폴더 경로: ${esc(a.drivePath)}</p>` : ""}
-        <form id="flink" class="flink" novalidate><label class="field"><span>이름</span><input type="text" name="fname" placeholder="예: 촬영계획서"></label><label class="field"><span>링크</span><input type="url" name="furl" placeholder="https://drive.google.com/..."></label><button class="btn sm" type="submit" style="height:44px">링크 추가</button></form></section>
+      <section class="panel"><h2 class="panel-title">첨부파일</h2><p class="panel-note">올린 파일은 구글 드라이브의 ${esc(a.id)} 폴더에 저장돼요. 이미 드라이브에 있는 파일은 링크로 연결해도 돼요.</p><ul class="files">${files}</ul>
+        ${a.drivePath ? `<p class="panel-note" style="margin:12px 0 0">이전 드라이브 폴더 경로: ${esc(a.drivePath)}</p>` : ""}
+        <div style="margin-top:16px">${uploadBox}</div>
+        <form id="flink" class="flink" novalidate><label class="field"><span>링크로 연결 · 이름</span><input type="text" name="fname" placeholder="예: 촬영계획서"></label><label class="field"><span>링크</span><input type="url" name="furl" placeholder="https://drive.google.com/..."></label><button class="btn sm" type="submit" style="height:44px">링크 추가</button></form></section>
     </div>
     <div class="stack">
       <section class="panel"><h2 class="panel-title">메모 남기기</h2><p class="panel-note">작성자: <b>${esc(S.author)}</b> (왼쪽 아래에서 바꿀 수 있습니다)</p>
@@ -436,6 +480,7 @@ function vWizard() {
   if (i === 3) body = `<div class="form-grid"><div class="wide field" data-f="regions"><span>지원 요청 지역<em>*</em></span><div class="chips" id="regchips">${REGIONS.map((r) => `<button type="button" class="chip" data-act="reg" data-v="${r}" aria-pressed="${d.regions.includes(r)}">${r}</button>`).join("")}</div>
     <label style="display:flex;gap:10px;align-items:center;margin-top:8px;font-weight:600"><input type="checkbox" name="undecided" ${d.undecided ? "checked" : ""} style="width:20px;height:20px"> 아직 정해지지 않았어요 (지역 미정)</label><span class="err"></span></div>
     <div class="wide">${f("request", "지원 요청사항", `<textarea name="request">${esc(d.request)}</textarea>`)}</div>
+    ${S.uploadUrl ? `<div class="wide field"><span>첨부파일</span><div class="drop" id="drop"><b>파일을 끌어다 놓거나 선택하세요</b>저장하면 구글 드라이브에 올라가요 · 한 파일당 25MB 이하<br><label class="btn sm" style="margin-top:12px;cursor:pointer">파일 선택<input type="file" id="pick" class="sr" multiple></label></div>${(d.queue || []).length ? `<ul class="files" style="margin-top:10px">${d.queue.map((x, k) => `<li class="file"><span class="ext">대기</span><span class="nm">${esc(x.name)}</span><span class="sz">${(x.size / 1048576).toFixed(1)} MB</span><button type="button" class="btn sm" data-act="qrm" data-i="${k}">빼기</button></li>`).join("")}</ul>` : ""}</div>` : ""}
     ${f("link1", "제작기획서·촬영계획서 링크", inp("link1", "url", "https://drive.google.com/..."), 0, "구글 드라이브 공유 링크. 나중에 신청 상세에서도 추가할 수 있어요")}${f("link2", "시나리오·스탭리스트 등 기타자료 링크", inp("link2", "url", "https://drive.google.com/..."))}</div>`;
   return `<header class="top"><div><h1>신청 등록</h1><p>접수번호는 저장할 때 자동으로 붙습니다.</p></div></header>
   <div class="reel" aria-label="등록 단계">${reel}</div>
@@ -473,7 +518,7 @@ async function saveDraft() {
   for (let tries = 0; tries < 3; tries++) {
     const id = nextId(d.receivedAt.slice(0, 4));
     const app = { id, receivedAt: d.receivedAt, source: d.source, title: d.title, director: d.director || "-", cast: d.cast || "-", kind: d.kind, type: d.type, media: d.media || "-", budget: d.budget || "-", staff: Number(d.staff) || 0, crankIn: d.crankIn, crankUp: d.crankUp, synopsis: d.synopsis || "-", company: d.company, applicant: { name: d.name, role: d.role || "-", phone: d.phone, email: d.email || "-" }, request: d.request || "-", supports: regions.map((r) => ({ region: r, status: "접수완료" })), assignee: d.assignee || S.author, files, drivePath: "" };
-    try { await persistNewApps([app]); S.apps.push(app); view.draft = null; view.step = 0; toast(`${id} 신청을 저장했어요`); location.hash = `#/apps/${encodeURIComponent(id)}`; return; }
+    try { await persistNewApps([app]); S.apps.push(app); const queue = d.queue || []; view.draft = null; view.step = 0; toast(`${id} 신청을 저장했어요`); location.hash = `#/apps/${encodeURIComponent(id)}`; if (queue.length) setTimeout(() => uploadFiles(app, queue), 400); return; }
     catch (e) { if (e && e.code === "23505") { await reloadData(); continue; } console.error(e); toast("저장하지 못했어요: " + (e.message || e)); if (btn) btn.disabled = false; return; }
   }
   toast("접수번호가 겹쳐 저장하지 못했어요. 다시 시도해 주세요"); if (btn) btn.disabled = false;
@@ -719,6 +764,10 @@ document.addEventListener("click", (e) => {
   else if (act === "appdel") { view.appDel = true; route(true); }
   else if (act === "appdelno") { view.appDel = false; route(true); }
   else if (act === "appdelyes") { const a = curApp(); if (a) { view.appDel = false; location.hash = "#/apps"; deleteApps([a.id]); } }
+  else if (act === "filerm") { view.fileDel = Number(el.dataset.i); route(true); }
+  else if (act === "filermno") { view.fileDel = null; route(true); }
+  else if (act === "filermyes") { const a = curApp(), i = Number(el.dataset.i); if (a) { const gone = a.files[i]; a.files = a.files.filter((_, k) => k !== i); view.fileDel = null; const files = a.files; const m = addMemo(a, { text: `첨부 목록에서 제거: ${gone ? gone.name : ""}` }); route(true); dbRun(async () => { q(await sb.from("applications").update({ files }).eq("id", a.id)); await persistMemo(m); }, "목록에서 제거했어요"); } }
+  else if (act === "qrm") { readStep(); view.draft.queue.splice(Number(el.dataset.i), 1); route(true); }
   else if (act === "memoedit") { view.memoEdit = el.dataset.id; view.memoDel = null; route(true); const t = $(".memo-edit textarea"); if (t) t.focus(); }
   else if (act === "memoeditcancel") { view.memoEdit = null; route(true); }
   else if (act === "memodel") { view.memoDel = el.dataset.id; view.memoEdit = null; route(true); }
@@ -738,6 +787,8 @@ document.addEventListener("change", (e) => {
   else if (act === "sup") { const a = curApp(), sp = a.supports[Number(el.dataset.i)], to = el.value; if (to === sp.status) return; const from = sp.status, region = sp.region; sp.status = to; const m = addMemo(a, { region, text: `${region} 지원 건 상태를 변경했습니다.`, statusChange: { from, to } }); route(); dbRun(async () => { q(await sb.from("supports").update({ status: to }).eq("application_id", a.id).eq("region", region)); await persistMemo(m); }, `${region}: ${to}`); }
   else if (el.classList.contains("pick")) { if (el.checked) view.sel.add(el.dataset.id); else view.sel.delete(el.dataset.id); view.delConfirm = false; route(true); }
   else if (el.id === "pickall") { const ids = filtered().map((a) => a.id); ids.forEach((id) => (el.checked ? view.sel.add(id) : view.sel.delete(id))); view.delConfirm = false; route(true); }
+  else if (el.id === "upfile") { const a = curApp(); if (a) uploadFiles(a, el.files); el.value = ""; }
+  else if (el.id === "pick") { readStep(); view.draft.queue = [...(view.draft.queue || []), ...el.files]; route(true); }
   else if (el.id === "lg") { if (el.files[0]) readLegacyFile(el.files[0]); }
   else if (el.id === "xl") { if (el.files[0]) readExcelFile(el.files[0]); }
   else if (el.id === "expfrom") view.exp.from = el.value;
@@ -747,6 +798,13 @@ document.addEventListener("change", (e) => {
 });
 document.addEventListener("input", (e) => { if (e.target.id === "fq") { view.filters.q = e.target.value; view.filters.limit = 60; clearTimeout(input.t); input.t = setTimeout(() => { const pos = e.target.selectionStart; route(); const n = $("#fq"); n.focus(); n.setSelectionRange(pos, pos); }, 250); } });
 const input = {};
+document.addEventListener("dragover", (e) => { const d = e.target.closest("#updrop, #drop"); if (d) { e.preventDefault(); d.classList.add("over"); } });
+document.addEventListener("dragleave", (e) => { const d = e.target.closest("#updrop, #drop"); if (d) d.classList.remove("over"); });
+document.addEventListener("drop", (e) => {
+  const d = e.target.closest("#updrop, #drop"); if (!d) return; e.preventDefault(); d.classList.remove("over");
+  if (d.id === "updrop") { const a = curApp(); if (a) uploadFiles(a, e.dataTransfer.files); }
+  else { readStep(); view.draft.queue = [...(view.draft.queue || []), ...e.dataTransfer.files]; route(true); }
+});
 document.addEventListener("submit", (e) => {
   if (!S) return;
   const f = e.target;
